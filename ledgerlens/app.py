@@ -6,6 +6,7 @@ import mimetypes
 import os
 import secrets
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.cookies import SimpleCookie
@@ -15,14 +16,17 @@ from urllib.parse import urlsplit
 
 from evalkit.common import canonical, digest, load, save_new, now
 from evalkit.sources import parse
-from evalkit.ai import make_request, send
+from evalkit.ai import send
 from evalkit.api_config import load_api_config
 from .store import Store, suppressed
 from .ez import Ez, local_open
 from .archive import Archive
+from .combined_review import prepare as prepare_review, validate as validate_review, context, plans, CHUNK_SIZE
 
 PROJECT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).with_name('static')
+# A socket timeout alone does not bound a slowly streaming HTTP response.
+AI_BATCH_TIMEOUT_SECONDS = 300
 
 
 class App:
@@ -38,12 +42,14 @@ class App:
         self.ez = Ez(runtime, self.root / 'ez', ez_port)
         self.lock = threading.RLock()
         self.job = {'state': 'idle', 'message': ''}
+        self._ai_timer = None
         self.server = None
         self.window = None
 
     def start(self):
         self.ez.start()
         try:
+            self.ez.suppress_existing(self.store)
             self.server = ThreadingHTTPServer(('127.0.0.1', self.port), handler(self))
         except Exception:
             self.ez.stop()
@@ -53,24 +59,58 @@ class App:
         return f'http://127.0.0.1:{self.port}/#key={self.secret}'
 
     def stop(self):
+        self.cancel_ai()
         if self.server:
             self.server.shutdown()
             self.server.server_close()
             self.server = None
         self.ez.stop()
 
+    def _finish_ai(self, state, message):
+        """Caller holds lock; invalidate this job before any late result can apply."""
+        if self._ai_timer:
+            self._ai_timer.cancel()
+            self._ai_timer = None
+        self.job = {**self.job, 'state': state, 'message': message}
+
+    def _expire_ai(self):
+        # Also called before mutations/results: safety does not depend on timer scheduling.
+        if self.job['state'] == 'running' and time.monotonic() >= self.job['deadline']:
+            self._finish_ai('error', 'AI 检查超时，已解除锁定；本批迟到结果不会采用。'
+                            f'此前已自动确认 {self.job["auto_approved"]} 笔，尚未自动入账。可重试或人工审核。')
+
+    def _ai_active(self, job_id):
+        self._expire_ai()
+        return self.job['state'] == 'running' and self.job.get('id') == job_id
+
+    def _watch_ai(self, job_id):
+        with self.lock:
+            if self.job.get('id') == job_id:
+                self._expire_ai()
+
+    def cancel_ai(self, job_id=None):
+        with self.lock:
+            self._expire_ai()
+            if job_id is not None and job_id != self.job.get('id'):
+                raise ValueError('检查任务已变化，请刷新后再操作。')
+            if self.job['state'] == 'running':
+                self._finish_ai('cancelled', '已取消本地检查，恢复人工操作；迟到结果不会采用。'
+                                f'此前已自动确认 {self.job["auto_approved"]} 笔，尚未自动入账。'
+                                '服务商可能仍在处理已发送请求并计费。')
+            return {'state': self.job['state']}
+
     def upload(self, files):
-        if not isinstance(files, list) or not 1 <= len(files) <= 2:
-            raise ValueError('每次请选择 1–2 个账单文件。')
+        if not isinstance(files, list) or not 1 <= len(files) <= 3:
+            raise ValueError('每次请选择 1–3 个账单文件。')
         prepared, platforms = [], set()
         for f in files:
             platform = f['platform']
-            if platform not in ('wechat', 'alipay') or platform in platforms:
+            if platform not in ('wechat', 'alipay', 'cmb') or platform in platforms:
                 raise ValueError('每个平台一次上传一个文件。')
             platforms.add(platform)
-            suffix = '.xlsx' if platform == 'wechat' else '.csv'
+            suffix = {'wechat': '.xlsx', 'alipay': '.csv', 'cmb': '.pdf'}[platform]
             if not f['name'].lower().endswith(suffix):
-                raise ValueError('微信请选择 XLSX；支付宝请选择 CSV。')
+                raise ValueError('微信请选择 XLSX；支付宝请选择 CSV；招商银行请选择 PDF。')
             raw = base64.b64decode(f['content'], validate=True)
             if len(raw) > 15 * 1024 * 1024:
                 raise ValueError('单个文件不能超过 15 MB。')
@@ -93,9 +133,9 @@ class App:
                 source['original_name'] = manifest['original_name']
                 sources.append(source)
             dates = [r['datetime'][:10] for r in records]
-            payload = {'schema_version': 1, 'parser_version': 'sources-v1-open-dates', 'sources': sources,
+            payload = {'schema_version': 1, 'parser_version': 'sources-v2-cmb-open-dates', 'sources': sources,
                        'records': records, 'scope': {'start': min(dates) if dates else None,
-                       'end': max(dates) if dates else None, 'bank_cross_source': 'not_tested'}}
+                       'end': max(dates) if dates else None, 'bank_cross_source': 'human_review_required' if 'cmb' in platforms else 'not_tested'}}
             data = {'dataset_id': digest(payload), **payload}
             save_new(folder / 'dataset.json', data)
             result = self.store.ingest(data)
@@ -109,50 +149,106 @@ class App:
             pass
         return result
 
-    def run_ai(self, batch):
+    def run_ai(self, batch=None):
         with self.lock:
+            self._expire_ai()
             if self.job['state'] == 'running':
                 raise ValueError('已有检查正在进行，请稍候。')
             with self.store.db() as db:
-                row = db.execute('SELECT data FROM batches WHERE id=?', (batch,)).fetchone()
-            if not row:
+                rows = list(db.execute('SELECT id,data FROM batches WHERE id=?', (batch,))) if batch else list(db.execute('SELECT id,data FROM batches'))
+            if batch and not rows:
                 raise ValueError('未知账单批次')
-            data = json.loads(row['data'])
-            self.job = {'state': 'running', 'message': '独立 AI 检查中，可继续查看记录；暂不能确认或入账。'}
+            items = self.store.snapshot(include_suppressed=True)['items']
+            data = context(items)
+            proposals = plans(items)
+            pending = sorted((i['id'] for i in items if i['state'] == 'pending'
+                              and i['approval_source'] != 'human' and not suppressed(i['raw'])),
+                             key=lambda sid: (proposals[sid]['kind'] in ('refund', 'duplicate'), sid))
+            # Every chunk sees ALL imported records, including prior confirmed rows.
+            # Chunking bounds output tokens, not the cross-platform context.
+            batches = [pending[n:n + CHUNK_SIZE] for n in range(0, len(pending), CHUNK_SIZE)]
+            if not batches:
+                self.job = {'state': 'done', 'message': '没有需要 AI 审核的记录；人工编辑、暂缓和已确认记录保持不变。'}
+                return
+            job_id = secrets.token_hex(12)
+            started = time.monotonic()
+            self.job = {'id': job_id, 'state': 'running', 'started': started,
+                        'deadline': started + AI_BATCH_TIMEOUT_SECONDS,
+                        'batch_index': 0, 'batch_count': len(batches), 'auto_approved': 0,
+                        'message': '正在准备 AI 审核；可取消后转人工处理。'}
+            self._ai_timer = threading.Timer(AI_BATCH_TIMEOUT_SECONDS, self._watch_ai, args=(job_id,))
+            self._ai_timer.daemon = True
+            self._ai_timer.start()
 
         def worker():
             try:
-                items = {i['id']: i for i in self.store.snapshot(include_suppressed=True)['items']}
-                candidate = {'schema_version': 1, 'dataset_id': data['dataset_id'], 'candidate_id': 'LedgerLens-review',
-                    'phase': 'initial', 'provenance': {'product': 'LedgerLens review draft', 'version': '1',
-                    'adapter': 'local-draft-v1', 'mode': 'combined', 'evidence': ['local sources, not native ezBookkeeping output']},
-                    'entries': [{'entry_id': r['source_id'], 'source_ids': [r['source_id']],
-                        'kind': 'excluded' if suppressed(r) else 'pending',
-                        'native_kind': 'excluded' if suppressed(r) or items[r['source_id']]['kind'] == 'duplicate' else items[r['source_id']]['kind'],
-                        'amount_cents': r['amount_cents'],
-                        'reason': 'User policy: amount below CNY 1 is excluded from review and statistics (including income, expenses and refunds); source retained.' if suppressed(r) else 'Human review required',
-                        'refund_allocations': []}
-                        for r in data['records']]}
                 config = load_api_config(PROJECT / 'api.local.json')
-                prepared = make_request(data, candidate, None, config)
-                folder = self.root / 'ai' / secrets.token_hex(12)
-                result = send(prepared, config, folder, authorized=True)
-                self.store.apply_ai(batch, result)
-                self.job = {'state': 'done' if result['status'].startswith('completed') else 'error',
-                            'message': 'AI 检查已返回；提示不是裁决，请人工确认。' if result['status'].startswith('completed') else 'AI 检查失败，未视为通过；可重试或人工检查全部记录。'}
+                total, failed = 0, 0
+                for index, targets in enumerate(batches, 1):
+                    with self.lock:
+                        if not self._ai_active(job_id):
+                            return
+                    items = self.store.snapshot(include_suppressed=True)['items']
+                    eligible = {i['id'] for i in items if i['state'] == 'pending' and i['approval_source'] != 'human' and not suppressed(i['raw'])}
+                    targets = [sid for sid in targets if sid in eligible]
+                    if not targets:
+                        continue
+                    prepared = prepare_review(data, items, config, targets)
+                    folder = self.root / 'ai' / secrets.token_hex(12)
+                    with self.lock:
+                        if not self._ai_active(job_id):
+                            return
+                        self.job.update(batch_index=index, deadline=time.monotonic() + AI_BATCH_TIMEOUT_SECONDS,
+                                        message=f'联合审核全部已导入平台：第 {index}/{len(batches)} 组；可取消后转人工处理。')
+                        self._ai_timer.cancel()
+                        self._ai_timer = threading.Timer(AI_BATCH_TIMEOUT_SECONDS, self._watch_ai, args=(job_id,))
+                        self._ai_timer.daemon = True
+                        self._ai_timer.start()
+                    result = send(prepared, config, folder, authorized=True, validator=validate_review)
+                    with self.lock:
+                        if not self._ai_active(job_id):
+                            return
+                        summary = self.store.apply_combined_review(result, prepared)
+                        total += summary['auto_approved']
+                        self.job['auto_approved'] = total
+                    failed += result['status'] not in ('completed_not_a_pass', 'completed_with_gaps') or result.get('model_identity') != 'matches'
+                with self.lock:
+                    if not self._ai_active(job_id):
+                        return
+                    remaining = self.store.snapshot()['pending']
+                    self._finish_ai('error' if failed else 'done',
+                                    f'本次联合处理自动确认 {total} 笔，仍有 {remaining} 笔待处理。'
+                                       + (f'{failed} 组接口或格式校验失败，对应记录可重试检查，不代表都有疑点。' if failed else '')
+                                       + '确认记录无需逐笔再点确认，点击“入账已确认记录”即可进入看板。')
             except Exception:
-                self.job = {'state': 'error', 'message': 'AI 检查未完成，请检查 API 配置；没有自动入账。'}
-        threading.Thread(target=worker, daemon=True).start()
+                with self.lock:
+                    if self._ai_active(job_id):
+                        self._finish_ai('error', 'AI 检查未完成，已解除锁定。可重试或人工审核；'
+                                        f'此前已自动确认 {self.job["auto_approved"]} 笔，尚未自动入账。请检查 API 配置或网络。')
+        self.ai_thread = threading.Thread(target=worker, daemon=True)
+        self.ai_thread.start()
 
     def snapshot(self):
-        result = self.store.snapshot()
-        result['job'] = self.job
+        with self.lock:
+            self._expire_ai()
+            # Keep record counts and terminal job state consistent; otherwise the
+            # UI could stop polling on "done" while still showing pending rows.
+            result = self.store.snapshot()
+            result['job'] = {k: v for k, v in self.job.items() if k not in ('started', 'deadline')}
+            if self.job['state'] == 'running':
+                result['job']['elapsed_seconds'] = max(0, int(time.monotonic() - self.job['started']))
+                result['job']['remaining_seconds'] = max(0, int(self.job['deadline'] - time.monotonic()))
+        if result.get('combined_review'):
+            report = result['combined_review']
+            result['combined_review'] = {'status': report.get('status'),
+                                        'auto_approved': report.get('auto_approved', 0)}
         # The full API evidence stays on disk, not copied into every UI response.
         for b in result['batches']:
             ai = b['ai']
             b['ai'] = {'status': ai.get('status'), 'historical': ai.get('historical', False),
                        'gaps': ai.get('review', {}).get('coverage_gaps', []),
-                       'findings': len(ai.get('review', {}).get('findings', []))}
+                       'auto_approved': ai.get('auto_approved', 0),
+                       'findings': len(ai.get('review', {}).get('findings', [])) + sum(d['decision'] == 'human' for d in ai.get('review', {}).get('decisions', []))}
         return result
 
 
@@ -204,6 +300,7 @@ def handler(app):
                 return self.respond(app.snapshot())
             if path == '/ll/archives':
                 with app.lock:
+                    app._expire_ai()
                     return self.respond(app.archive.catalog())
             if path == '/ll/ez-session':
                 return self.respond(app.ez.frontend_session())
@@ -223,7 +320,7 @@ def handler(app):
         def do_POST(self):
             try:
                 size = int(self.headers.get('Content-Length', '0'))
-                if not 0 < size <= 42 * 1024 * 1024:
+                if not 0 < size <= 62 * 1024 * 1024:
                     return self.respond({'error': '请求大小无效'}, 400)
                 self.connection.settimeout(15)
                 raw_body = self.rfile.read(size)
@@ -260,11 +357,12 @@ def handler(app):
                 if not self.authenticated():
                     return self.respond({'error': '请通过桌面入口打开。'}, 401)
                 with app.lock:
+                    app._expire_ai()
                     if app.job['state'] == 'running' and self.path in ('/ll/decision', '/ll/publish', '/ll/upload'):
                         raise ValueError('AI 检查正在进行，完成后再确认或入账。')
                     if self.path == '/ll/upload':
                         result = app.upload(payload['files'])
-                        if payload.get('ai') and result['added']:
+                        if payload.get('ai'):
                             app.run_ai(result['batch_id'])
                     elif self.path == '/ll/decision':
                         app.store.decide(payload['id'], payload)
@@ -272,8 +370,12 @@ def handler(app):
                     elif self.path == '/ll/publish':
                         result = app.ez.publish(app.store)
                     elif self.path == '/ll/ai':
-                        app.run_ai(payload['batch_id'])
+                        app.run_ai(payload.get('batch_id'))
                         result = {'started': True}
+                    elif self.path == '/ll/ai/cancel':
+                        if not payload.get('job_id'):
+                            raise ValueError('缺少检查任务编号，请刷新后再操作。')
+                        result = app.cancel_ai(payload['job_id'])
                     elif self.path == '/ll/archive/open':
                         folder = app.archive.folder(payload.get('id'))
                         os.startfile(str(folder))

@@ -134,7 +134,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError('API redirects prohibited: verify endpoint explicitly')
 
 
-def send(prepared, config, output_folder, authorized=False, transport=None):
+def send(prepared, config, output_folder, authorized=False, transport=None, validator=None):
     if not authorized:
         raise ValueError('Explicit --send required; no network request made')
     endpoint = config.get('endpoint', '')
@@ -178,7 +178,7 @@ def send(prepared, config, output_folder, authorized=False, transport=None):
         texts = [c['text'] for o in parsed.get('output', []) if o.get('type') == 'message'
                  for c in o.get('content', []) if c.get('type') == 'output_text']
         review = json.loads(''.join(texts))
-        result['status'] = validate_response(review, prepared)
+        result['status'] = (validator or validate_response)(review, prepared)
         result['review'] = review
     except urllib.error.HTTPError as exc:
         result['error_type'] = type(exc).__name__

@@ -50,7 +50,7 @@ class Archive:
                 if not manifests:
                     # An older interrupted upload may have no manifest at all.
                     manifests = [{'filename': p.name, 'platform': p.stem} for p in folder.iterdir()
-                                 if p.suffix.lower() in ('.csv', '.xlsx')]
+                                 if p.suffix.lower() in ('.csv', '.xlsx', '.pdf')]
                 for manifest in manifests:
                     name = manifest['filename']
                     if Path(name).name != name or '/' in name or '\\' in name:

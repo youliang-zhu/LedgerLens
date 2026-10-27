@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from evalkit.common import load, save_new
+from .store import suppressed
 
 
 def local_open(request, timeout=30):
@@ -155,8 +156,53 @@ class Ez:
         path = folder / (datetime.now().strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3) + '.db')
         with closing(sqlite3.connect(self.root / 'ledger.db')) as source, closing(sqlite3.connect(path)) as target:
             source.backup(target)
+        return path
+
+    def suppress_existing(self, store):
+        """Remove only verified LedgerLens sub-yuan posts, with recoverable backups.
+
+        ezBookkeeping's API soft-deletes its statistical copy; originals remain.
+        Read the owned local ledger to recover safely after a lost API response.
+        """
+        items = [i for i in store.snapshot(include_suppressed=True)['items']
+                 if i['state'] == 'posted' and suppressed(i['raw'])]
+        if not items:
+            return 0
+        ledger_backup, review_backup = self.backup(), store.backup()
+        count = 0
+        for item in items:
+            if not item['ez_id']:
+                raise ValueError('小额历史记录缺少账本编号，需核对后才能展示统计。')
+
+            def read_post():
+                with closing(sqlite3.connect((self.root / 'ledger.db').as_uri() + '?mode=ro', uri=True)) as db:
+                    db.row_factory = sqlite3.Row
+                    row = db.execute('SELECT amount,comment,deleted FROM "transaction" WHERE transaction_id=?', (item['ez_id'],)).fetchone()
+                    return dict(row) if row else None
+
+            native = read_post()
+            if (not native or abs(native['amount']) != item['raw']['amount_cents']
+                    or not native['comment'].startswith(f"[LL:{item['id']}] ")):
+                raise ValueError('小额历史记录与账本证据不一致，未移除；请人工核对。')
+            if not native['deleted']:
+                try:
+                    self.request('/v1/transactions/delete.json', {'id': str(item['ez_id'])})
+                except Exception:
+                    # Do not retry a write; confirm its actual local outcome first.
+                    if not read_post()['deleted']:
+                        raise
+                if not read_post()['deleted']:
+                    raise RuntimeError('小额流水移出统计尚未确认，请重新打开后核对。')
+            with store.db() as db:
+                db.execute("UPDATE items SET state='suppressed',review_reason='低于 1 元：已备份并移出统计账本，原件保留' WHERE id=?", (item['id'],))
+                store.event(db, item['id'], 'suppressed_from_ledger',
+                            {'ez_id': item['ez_id'], 'ledger_backup': str(ledger_backup), 'review_backup': str(review_backup)})
+            count += 1
+        return count
 
     def publish(self, store):
+        self.suppress_existing(store)
+        store.recheck_auto()
         self.backup()
         count = 0
         # Expenses first: a refund can be sent only after its target was sent.
@@ -173,7 +219,7 @@ class Ez:
                     continue
             r = item['raw']
             # Platform account is deliberately a statistical container, not a bank balance.
-            account = self.account('支付宝流水' if r['platform'] == 'alipay' else '微信流水')
+            account = self.account({'alipay': '支付宝流水', 'wechat': '微信流水', 'cmb': '招商银行流水'}[r['platform']])
             category = self.category(item['kind'], item['category'])
             comment = f"[LL:{item['id']}] {r['counterparty']} {r['description']}"
             if item['target']:

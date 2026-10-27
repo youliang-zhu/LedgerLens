@@ -2,10 +2,13 @@
 import json
 import sqlite3
 from contextlib import contextmanager
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
 from evalkit.common import canonical, digest, now
+from .auto_review import VERSION, blockers, validate_review, possible_duplicate
+from . import combined_review as joint
 
 KINDS = {'expense', 'income', 'refund', 'transfer', 'excluded', 'duplicate'}
 
@@ -18,6 +21,11 @@ def suppressed(record):
 def suggestion(r):
     kind = 'expense' if r['direction'] == '支出' else 'income' if r['direction'] == '收入' else 'excluded'
     hints = []
+    if r['platform'] == 'cmb':
+        hints.append('银行扣款可能与微信／支付宝重复。先确认是否为同笔交易，再标为重复并关联保留记录；不能仅凭金额相同合并。')
+        hints.append('原表只有记账日期，00:00:00 仅是兼容存储占位，不是实际交易时间；系统来源编号不是银行订单号。')
+        if r['direction'] == '收入':
+            hints.append('银行入账可能为收入、退款或自有转账，请核对后选择类型。')
     if '退款' in r['type']:
         kind = 'refund'
         hints.append('退款：请选择原消费，不能仅凭金额相同关联。')
@@ -53,7 +61,15 @@ class Store:
                     payload TEXT NOT NULL, created TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS batches (
                     id TEXT PRIMARY KEY, data TEXT NOT NULL, ai TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS combined_reviews (
+                    request_hash TEXT PRIMARY KEY, dataset_id TEXT NOT NULL,
+                    ai TEXT NOT NULL, created TEXT NOT NULL);
             ''')
+            columns = {r['name'] for r in db.execute('PRAGMA table_info(items)')}
+            for column in ('approval_source', 'review_reason', 'review_policy'):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            db.execute("UPDATE items SET approval_source='human' WHERE approval_source='' AND id IN (SELECT item_id FROM events WHERE action IN ('confirm','edit','defer'))")
 
     @contextmanager
     def db(self):
@@ -68,6 +84,15 @@ class Store:
     def event(self, db, sid, action, payload):
         db.execute('INSERT INTO events(item_id,action,payload,created) VALUES(?,?,?,?)',
                    (sid, action, canonical(payload), now()))
+
+    def backup(self):
+        import secrets
+        folder = self.path.parent / 'backups'
+        folder.mkdir(exist_ok=True)
+        path = folder / ('review-' + secrets.token_hex(12) + '.db')
+        with closing(sqlite3.connect(self.path)) as source, closing(sqlite3.connect(path)) as target:
+            source.backup(target)
+        return path
 
     def ingest(self, data, historical_review=None):
         records = data['records']
@@ -86,10 +111,9 @@ class Store:
                 # Similarity only raises a question. It never merges records.
                 for prior in db.execute('SELECT id,raw FROM items'):
                     other = json.loads(prior['raw'])
-                    if (other['amount_cents'] == r['amount_cents'] and other['datetime'][:10] == r['datetime'][:10]
-                            and other['counterparty'] == r['counterparty'] and kind != 'refund'):
-                        hints.append('同日同金额同对方的另一条记录，请检查是否重复：' + prior['id'])
-                hints.append('首次接入逐笔确认；系统建议不是已核实结论。')
+                    if possible_duplicate(r, other):
+                        hints.append('同金额且日期接近的另一条记录，请核对是否重复（不是自动合并依据）：' + prior['id'])
+                hints.append('可运行 AI 审核：明确的普通消费自动确认，不确定的留给人工。')
                 category = r['type'] if r['platform'] == 'alipay' and kind == 'expense' else ('其他支出' if kind in ('expense', 'refund') else '其他收入')
                 db.execute('INSERT INTO items(id,raw,fingerprint,kind,category,hints,updated) VALUES(?,?,?,?,?,?,?)',
                            (r['source_id'], canonical(r), identity(r), kind, category, canonical(hints), now()))
@@ -97,9 +121,153 @@ class Store:
                 added += 1
             db.execute('INSERT OR IGNORE INTO batches VALUES(?,?,?)',
                        (data['dataset_id'], canonical(data), canonical({'status': 'not_run'})))
+            self._recheck_auto(db)
         if historical_review:
             self.apply_ai(data['dataset_id'], historical_review, historical=True)
         return {'added': added, 'skipped': len(records) - added, 'batch_id': data['dataset_id']}
+
+    def _recheck_auto(self, db):
+        rows = list(db.execute('SELECT * FROM items'))
+        records = [json.loads(r['raw']) for r in rows]
+        combined = joint.plans([{**dict(r), 'raw': record} for r, record in zip(rows, records)])
+        for item, record in zip(rows, records):
+            if item['approval_source'] != 'ai' or item['state'] != 'approved':
+                continue
+            if item['review_policy'] == joint.VERSION:
+                proposal = combined.get(item['id'])
+                reasons = list(proposal['blockers']) if proposal else ['来源已屏蔽']
+                if proposal and (proposal['kind'], proposal['target']) != (item['kind'], item['target']):
+                    reasons.append('联合关联证据已变化')
+            else:
+                reasons = blockers(record, records)
+            if reasons:
+                reason = '新增或更新证据触发复核：' + '；'.join(reasons)
+                db.execute("UPDATE items SET state='pending',review_reason=?,updated=? WHERE id=?", (reason, now(), item['id']))
+                self.event(db, item['id'], 'auto_reopened', {'reason': reason})
+
+    def recheck_auto(self):
+        with self.db() as db:
+            self._recheck_auto(db)
+
+    def apply_auto_review(self, batch_id, result, prepared):
+        """Only fresh, explicit API decisions plus local gates can approve rows."""
+        if (prepared.get('prompt_version') != VERSION or prepared.get('dataset_id') != batch_id
+                or result.get('dataset_id') != batch_id or result.get('historical')
+                or prepared.get('body_hash') != digest(prepared.get('body'))
+                or result.get('body_hash') != prepared['body_hash']):
+            raise ValueError('自动审核证据不匹配')
+        review = result.get('review')
+        valid = result.get('status') == 'completed_not_a_pass' and result.get('model_identity') == 'matches'
+        if review is not None:
+            status = validate_review(review, prepared)
+            valid = valid and status == 'completed_not_a_pass'
+        else:
+            valid = False
+        decisions = {d['source_id']: d for d in (review or {}).get('decisions', [])}
+        approved = 0
+        with self.db() as db:
+            batch = db.execute('SELECT data FROM batches WHERE id=?', (batch_id,)).fetchone()
+            if not batch:
+                raise ValueError('未知批次')
+            ids = {r['source_id'] for r in json.loads(batch['data'])['records'] if not suppressed(r)}
+            sent_ids = {r['source_id'] for r in json.loads(prepared['body']['input'])['records']}
+            if sent_ids != ids:
+                raise ValueError('自动审核来源覆盖不匹配')
+            rows = list(db.execute('SELECT * FROM items'))
+            records = [json.loads(r['raw']) for r in rows]
+            for item, record in zip(rows, records):
+                if item['id'] not in ids or item['state'] not in ('pending', 'approved') or item['approval_source'] == 'human':
+                    continue
+                if item['state'] == 'approved' and item['approval_source'] != 'ai':
+                    continue
+                d = decisions.get(item['id'])
+                reasons = blockers(record, records)
+                if item['kind'] != 'expense' or not item['category'] or len(item['category']) > 40 or item['target']:
+                    reasons.append('当前记账类型或分类需要人工确认')
+                if not valid:
+                    reasons.append('AI 检查失败、覆盖不完整或模型身份未核实；未自动通过')
+                elif not d or d['decision'] != 'approve' or d['kind'] != item['kind']:
+                    reasons.append('AI 要求人工核对或判断与现有类型不同')
+                reason = '；'.join(reasons) if reasons else '规则校验与 AI 逐笔审核通过（不保证零误判）'
+                if d:
+                    reason += '\nAI 依据：' + d['reason']
+                state = 'pending' if reasons else 'approved'
+                db.execute('UPDATE items SET state=?,approval_source=?,review_reason=?,updated=? WHERE id=?',
+                           (state, 'ai' if state == 'approved' else item['approval_source'], reason, now(), item['id']))
+                self.event(db, item['id'], 'auto_approved' if state == 'approved' else 'auto_needs_human',
+                           {'policy': VERSION, 'batch': batch_id, 'body_hash': prepared['body_hash'], 'reason': reason})
+                approved += state == 'approved' and item['state'] != 'approved'
+            db.execute('UPDATE batches SET ai=? WHERE id=?',
+                       (canonical({**result, 'historical': False, 'auto_approved': approved}), batch_id))
+        return {'auto_approved': approved}
+
+    def apply_combined_review(self, result, prepared):
+        if (prepared.get('prompt_version') != joint.VERSION or result.get('historical')
+                or prepared.get('body_hash') != digest(prepared.get('body'))
+                or result.get('body_hash') != prepared['body_hash']
+                or result.get('dataset_id') != prepared.get('dataset_id')):
+            raise ValueError('联合审核证据不匹配')
+        payload = json.loads(prepared['body']['input'])
+        targets = set(payload['target_ids'])
+        review = result.get('review')
+        if review is not None:
+            joint.validate(review, prepared)
+        valid = bool(review is not None and result.get('model_identity') == 'matches'
+                     and result.get('status') in ('completed_not_a_pass', 'completed_with_gaps'))
+        decisions = {d['source_id']: d for d in (review or {}).get('decisions', [])}
+        gaps = {sid for g in (review or {}).get('coverage_gaps', []) for sid in g['source_ids']}
+        approved = 0
+        with self.db() as db:
+            # Serialize with imports/human edits, including other local processes.
+            db.execute('BEGIN IMMEDIATE')
+            items = [{**dict(r), 'raw': json.loads(r['raw'])} for r in db.execute('SELECT * FROM items')]
+            if joint.context(items)['dataset_id'] != prepared['dataset_id']:
+                raise ValueError('账单来源已变化，请重新联合审核；旧结果未采用')
+            indexed = {i['id']: i for i in items}
+            proposed = joint.plans(items)
+            if not targets <= set(proposed):
+                raise ValueError('联合审核引用了未知或小额来源')
+            # Refund originals first; duplicates do not imply that the original's purpose is known.
+            for sid in sorted(targets, key=lambda x: proposed[x]['kind'] in ('refund', 'duplicate')):
+                item = indexed[sid]
+                if item['state'] != 'pending' or item['approval_source'] == 'human':
+                    continue
+                p, d = proposed[sid], decisions.get(sid)
+                reasons = list(p['blockers'])
+                if not valid:
+                    reasons.append('AI 接口或校验失败，尚未完成检查；可重试')
+                elif sid in gaps or not d:
+                    reasons.append('AI 未完成本笔检查或指出本笔证据缺失')
+                elif d['decision'] != 'approve' or (d['kind'], d['target']) != (p['kind'], p['target']):
+                    reasons.append('AI 对本笔要求人工确认或与本地证据不一致')
+                if p['kind'] == 'unknown':
+                    reasons.append('用途未知')
+                category = p['category'] or item['category']
+                if p['kind'] == 'refund':
+                    original = indexed[p['target']]
+                    allocated = db.execute("SELECT COALESCE(SUM(json_extract(raw,'$.amount_cents')),0) FROM items WHERE target=? AND kind='refund' AND state IN ('approved','posted','sending','uncertain')", (p['target'],)).fetchone()[0]
+                    if original['kind'] != 'expense' or original['state'] not in ('approved', 'posted'):
+                        reasons.append('原消费尚未确认，不能先抵扣退款')
+                    elif allocated + item['raw']['amount_cents'] > original['raw']['amount_cents']:
+                        reasons.append('累计退款超过原消费')
+                    category = original['category']
+                reason = '；'.join(dict.fromkeys(reasons)) if reasons else '联合规则与 AI 通过：' + '；'.join(p['evidence'])
+                if d:
+                    reason += '\nAI 依据：' + d['reason']
+                state = 'pending' if reasons else 'approved'
+                if state == 'approved':
+                    db.execute("UPDATE items SET kind=?,category=?,target=?,note=?,state='approved',approval_source='ai',review_reason=?,review_policy=?,updated=? WHERE id=?",
+                               (p['kind'], category, p['target'], '；'.join(p['evidence']), reason, joint.VERSION, now(), sid))
+                    indexed[sid].update(state=state, kind=p['kind'], category=category, target=p['target'])
+                    approved += 1
+                else:
+                    db.execute('UPDATE items SET review_reason=?,review_policy=?,updated=? WHERE id=?',
+                               (reason, joint.VERSION if valid and (d or sid in gaps) else '', now(), sid))
+                self.event(db, sid, 'auto_approved' if state == 'approved' else 'auto_needs_human',
+                           {'policy': joint.VERSION, 'body_hash': prepared['body_hash'], 'reason': reason})
+            db.execute('INSERT OR REPLACE INTO combined_reviews VALUES(?,?,?,?)',
+                       (prepared['body_hash'], prepared['dataset_id'], canonical({**result, 'auto_approved': approved}), now()))
+        return {'auto_approved': approved}
 
     def apply_ai(self, batch_id, result, historical=False):
         with self.db() as db:
@@ -130,10 +298,14 @@ class Store:
             items = [{**dict(r), 'raw': json.loads(r['raw']), 'hints': json.loads(r['hints'])}
                      for r in db.execute('SELECT * FROM items ORDER BY json_extract(raw,\'$.datetime\') DESC,id')]
             batches = [{'id': r['id'], 'ai': json.loads(r['ai'])} for r in db.execute('SELECT id,ai FROM batches')]
+            latest = db.execute('SELECT ai FROM combined_reviews ORDER BY created DESC,rowid DESC LIMIT 1').fetchone()
         visible = [r for r in items if not suppressed(r['raw'])]
         pending = sum(r['state'] in ('pending', 'deferred') for r in visible)
         unsynced = sum(r['state'] in ('approved', 'sending', 'uncertain') for r in visible)
         return {'items': items if include_suppressed else visible,
+                'auto_approved': sum(r['approval_source'] == 'ai' and r['state'] in ('approved', 'posted', 'resolved') for r in visible),
+                'awaiting_ai': sum(r['state'] == 'pending' and r['approval_source'] != 'human' and r['review_policy'] != joint.VERSION for r in visible),
+                'combined_review': json.loads(latest['ai']) if latest else None,
                 'suppressed': len(items) - len(visible),
                 'pending': pending, 'unsynced': unsynced, 'batches': batches,
                 'incomplete': bool(pending or unsynced),
@@ -176,8 +348,9 @@ class Store:
                         if allocated + r['amount_cents'] > original['amount_cents']:
                             raise ValueError('累计退款超过原消费金额。请重新核对。')
                         category = other['category']
-                    elif other['kind'] not in ('expense', 'income', 'transfer') or original['amount_cents'] != r['amount_cents']:
-                        raise ValueError('重复记录须关联同金额且不是退款／重复标记的保留记录。')
+                    elif (other['kind'] not in ('expense', 'income', 'transfer')
+                          and not (r['platform'] == 'cmb' and r['direction'] == '收入' and other['kind'] == 'refund')) or original['amount_cents'] != r['amount_cents']:
+                        raise ValueError('重复记录须关联同金额的有效保留记录；银行退款入账也可关联已确认的退款。')
                 elif target:
                     raise ValueError('仅退款和重复记录需要关联对象')
                 if kind in ('excluded', 'transfer', 'duplicate') and not note:
@@ -186,7 +359,7 @@ class Store:
             dependents = db.execute("SELECT 1 FROM items WHERE target=? AND state IN ('approved','posted','sending','uncertain') LIMIT 1", (sid,)).fetchone()
             if dependents and (state != 'approved' or kind != item['kind'] or category != item['category']):
                 raise ValueError('已有已确认的关联记录，请先处理关联记录。')
-            db.execute('UPDATE items SET kind=?,category=?,target=?,note=?,state=?,updated=? WHERE id=?',
+            db.execute("UPDATE items SET kind=?,category=?,target=?,note=?,state=?,updated=?,approval_source='human' WHERE id=?",
                        (kind, category, target, note, state, now(), sid))
             self.event(db, sid, action, {'kind': kind, 'category': category, 'target': target, 'note': note, 'state': state})
 
