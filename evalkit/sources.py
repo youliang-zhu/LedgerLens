@@ -62,6 +62,11 @@ def read_rows(path, platform):
 
 
 def parse(path, platform, *, experiment_scope=True):
+    if platform == 'cmb':
+        from .cmb import parse as parse_cmb
+        return parse_cmb(path)
+    if platform not in FIELDS:
+        raise ValueError('Unsupported source platform')
     rows, fmt = read_rows(path, platform)
     indexes = [i for i, row in enumerate(rows) if '交易时间' in [clean(v) for v in row]]
     if len(indexes) != 1:

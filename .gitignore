@@ -6,6 +6,7 @@ data/
 *.tsv
 *.xls
 *.xlsx
+*.pdf
 *.zip
 *.log
 truth*.json
