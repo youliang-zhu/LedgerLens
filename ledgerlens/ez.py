@@ -12,7 +12,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from evalkit.common import load, save_new
-from .store import suppressed
+from .store import suppressed, valid_month
 
 
 def local_open(request, timeout=30):
@@ -121,6 +121,21 @@ class Ez:
         result = self.request('/authorize.json', {'loginName': credentials['username'],
                                                   'password': credentials['password']})
         return {'token': result['token'], 'user': result['user']}
+
+    def month_totals(self, month):
+        valid_month(month)
+        year, number = map(int, month.split('-'))
+        tz = timezone(timedelta(hours=8))
+        start = int(datetime(year, number, 1, tzinfo=tz).timestamp())
+        end = int(datetime(year + (number == 12), 1 if number == 12 else number + 1, 1, tzinfo=tz).timestamp()) - 1
+        data = self.request(f'/v1/transactions/amounts.json?use_transaction_timezone=true&query=thisMonth_{start}_{end}')
+        amounts = data['thisMonth']['amounts']
+        if any(a['currency'] != 'CNY' for a in amounts):
+            raise ValueError('月份统计包含非人民币，暂不能合并显示')
+        income = sum(int(a['incomeAmount']) for a in amounts)
+        expense = sum(int(a['expenseAmount']) for a in amounts)
+        return {'income': income, 'expense': expense, 'net': income - expense,
+                'start_time': start, 'end_time': end}
 
     def _mappings(self):
         self.accounts = {a['name']: a['id'] for a in self.request('/v1/accounts/list.json?visible_only=false')}

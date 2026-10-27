@@ -26,6 +26,7 @@ const context = vm.createContext({
   confirm: () => true, alert: message => { throw Error(message); },
   fetch: async (url, options) => {
     if (unavailable) throw Error('synthetic offline');
+    if (url.startsWith('/ll/month?')) return {ok:true,json:async()=>({note:{month:new URL(url,'http://localhost').searchParams.get('month'),text:'',revision:0},totals:{income:50000,expense:7500,net:42500}})};
     if (url === '/ll/ez-session') return {ok: true, json: async () => ({token:'synthetic-token',user:{id:'test'}})};
     if (url === '/ll/publish') return {ok:true, json:async()=>({posted_now:1})};
     if (url === '/ll/ai/cancel') {
@@ -37,6 +38,7 @@ const context = vm.createContext({
 });
 const flush = () => new Promise(resolve => setImmediate(resolve));
 (async () => {
+  vm.runInContext(fs.readFileSync(path.join(staticRoot, 'month.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(staticRoot, 'ui.js'), 'utf8'), context);
   await flush();
   assert.equal(elements.autoReview.disabled, false);

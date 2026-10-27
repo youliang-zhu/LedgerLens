@@ -1,5 +1,6 @@
 """Durable source evidence and explicit human decisions; amounts are integer cents."""
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from contextlib import closing
@@ -11,6 +12,12 @@ from .auto_review import VERSION, blockers, validate_review, possible_duplicate
 from . import combined_review as joint
 
 KINDS = {'expense', 'income', 'refund', 'transfer', 'excluded', 'duplicate'}
+
+
+def valid_month(month):
+    if not isinstance(month, str) or not re.fullmatch(r'(19\d{2}|20\d{2}|2100)-(0[1-9]|1[0-2])', month):
+        raise ValueError('月份格式应为 YYYY-MM（1900–2100 年）')
+    return month
 
 
 def suppressed(record):
@@ -64,6 +71,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS combined_reviews (
                     request_hash TEXT PRIMARY KEY, dataset_id TEXT NOT NULL,
                     ai TEXT NOT NULL, created TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS monthly_notes (
+                    month TEXT PRIMARY KEY, text TEXT NOT NULL,
+                    revision INTEGER NOT NULL, updated TEXT NOT NULL);
             ''')
             columns = {r['name'] for r in db.execute('PRAGMA table_info(items)')}
             for column in ('approval_source', 'review_reason', 'review_policy'):
@@ -84,6 +94,28 @@ class Store:
     def event(self, db, sid, action, payload):
         db.execute('INSERT INTO events(item_id,action,payload,created) VALUES(?,?,?,?)',
                    (sid, action, canonical(payload), now()))
+
+    def month_note(self, month):
+        valid_month(month)
+        with self.db() as db:
+            row = db.execute('SELECT * FROM monthly_notes WHERE month=?', (month,)).fetchone()
+        return dict(row) if row else {'month': month, 'text': '', 'revision': 0, 'updated': None}
+
+    def save_month_note(self, month, text, revision):
+        valid_month(month)
+        if not isinstance(text, str) or len(text) > 5000:
+            raise ValueError('本月总结最多 5000 字')
+        if type(revision) is not int or revision < 0:
+            raise ValueError('总结版本无效，请重新读取')
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            old = db.execute('SELECT revision FROM monthly_notes WHERE month=?', (month,)).fetchone()
+            if revision != (old['revision'] if old else 0):
+                raise ValueError('其他窗口已更新本月总结；当前文字已保留，请复制后重新读取，避免覆盖')
+            result = {'month': month, 'text': text, 'revision': revision + 1, 'updated': now()}
+            db.execute('INSERT INTO monthly_notes VALUES(?,?,?,?) ON CONFLICT(month) DO UPDATE SET text=excluded.text,revision=excluded.revision,updated=excluded.updated',
+                       (month, text, result['revision'], result['updated']))
+        return result
 
     def backup(self):
         import secrets

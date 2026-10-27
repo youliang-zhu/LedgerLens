@@ -180,6 +180,9 @@ def run_joint(runtime):
         assert app.ez.request('/v1/transactions/count.json')['totalCount'] == 3
         totals = app.ez.request('/v1/transactions/amounts.json?use_transaction_timezone=true&query=thisMonth_1790784000_1793462399')['thisMonth']['amounts']
         assert len(totals) == 1 and int(totals[0]['incomeAmount']) == 50000 and int(totals[0]['expenseAmount']) == 7500
+        monthly = app.ez.month_totals('2026-10')
+        assert (monthly['income'], monthly['expense'], monthly['net']) == (50000, 7500, 42500)
+        assert app.ez.month_totals('2026-09')['net'] == 0
         # Calendar uses monthly items + account/category maps, unlike overview totals.
         calendar = app.ez.request('/v1/transactions/list/by_month.json?year=2026&month=10&type=0&trim_account=true&trim_category=true&trim_tag=true')
         assert len(calendar['items']) == 3

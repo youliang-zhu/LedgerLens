@@ -15,10 +15,16 @@
 <p class="small">自动确认的记录无需再逐笔点击；点击“入账已确认记录”后才会进入统计看板。未运行 AI、检查失败或证据不足的记录留在待处理区；人工修改和暂缓不会被 AI 覆盖。自有转账、不计收支及重复项不进入收支看板。已入账记录暂不支持在此修改。</p>
 </main>
 <section id="dashboard" hidden>
+<section class="month-panel" aria-label="月份与本月总结">
+<div class="month-toolbar"><button id="monthPrev" aria-label="上个月">‹ 上个月</button><h2 id="monthTitle">本月</h2><input id="monthPicker" type="month" min="1900-01" max="2100-12" aria-label="选择月份"><button id="monthNext" aria-label="下个月">下个月 ›</button><button id="monthToday">回到本月</button></div>
+<div class="month-totals"><span>收入 <strong id="monthIncome">—</strong></span><span>支出 <strong id="monthExpense">—</strong></span><span>收支结余 <strong id="monthNet">—</strong></span></div><p id="monthTotalsStatus" class="small"></p>
+<label id="monthNoteLabel" for="monthNote">本月总结</label><textarea id="monthNote" rows="2" maxlength="5000" placeholder="写下这个月的消费回顾或特别事项…仅保存在本机，不发送 AI。"></textarea>
+<div class="month-save"><span id="monthSaveStatus" class="small" role="status">自动保存</span><button id="monthRetry" hidden>重试保存</button><button id="monthReload" hidden>重新读取</button></div>
+</section>
 <div class="actions"><button id="dashboardRefresh">刷新看板</button><p id="dashboardStatus" class="small" role="status">仅展示已入账记录；流水账户余额不代表真实资产。修改账目请回审核入口。</p></div><iframe id="ezframe" title="ezBookkeeping 统计看板"></iframe></section>
 <section id="archives" hidden>
 <h1>本地账单原件</h1><p>上传文件按批次独立保存，不覆盖旧文件；审核、入账和小额屏蔽均不删除原件。解析失败的已接收文件也会保留。</p>
 <p class="small">本机保存不等于备份。换电脑或重装前，请关闭软件并备份整个 .local/app 目录。</p>
 <p id="archiveRoot" class="small"></p><button id="archiveRefresh">刷新并校验原件</button><div id="archiveList" aria-live="polite"></div>
 </section>
-<script src="/ll/ui.js"></script></html>
+<script src="/ll/month.js"></script><script src="/ll/ui.js"></script></html>

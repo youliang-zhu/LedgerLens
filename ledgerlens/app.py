@@ -12,7 +12,7 @@ import urllib.request
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 from evalkit.common import canonical, digest, load, save_new, now
 from evalkit.sources import parse
@@ -290,6 +290,7 @@ def handler(app):
                       '/favicon.ico': ('icon.ico', 'image/x-icon'),
                       '/ll/icon.png': ('icon.png', 'image/png'),
                       '/ll/ui.js': ('ui.js', 'text/javascript; charset=utf-8'),
+                      '/ll/month.js': ('month.js', 'text/javascript; charset=utf-8'),
                       '/ll/ui.css': ('ui.css', 'text/css; charset=utf-8')}
             if path in assets:
                 file, mime = assets[path]
@@ -298,6 +299,18 @@ def handler(app):
                 return self.respond({'error': '请通过桌面入口打开 LedgerLens。'}, 401)
             if path == '/ll/state':
                 return self.respond(app.snapshot())
+            if path == '/ll/month':
+                month = parse_qs(urlsplit(self.path).query).get('month', [''])[0]
+                try:
+                    note = app.store.month_note(month)
+                except ValueError as exc:
+                    return self.respond({'error': str(exc)}, 400)
+                try:
+                    totals = app.ez.month_totals(month)
+                    error = None
+                except Exception:
+                    totals, error = None, '账本统计暂不可用；总结仍可编辑保存。'
+                return self.respond({'note': note, 'totals': totals, 'totals_error': error})
             if path == '/ll/archives':
                 with app.lock:
                     app._expire_ai()
@@ -367,6 +380,8 @@ def handler(app):
                     elif self.path == '/ll/decision':
                         app.store.decide(payload['id'], payload)
                         result = {'saved': True}
+                    elif self.path == '/ll/month-note':
+                        result = app.store.save_month_note(payload.get('month'), payload.get('text'), payload.get('revision'))
                     elif self.path == '/ll/publish':
                         result = app.ez.publish(app.store)
                     elif self.path == '/ll/ai':

@@ -37,11 +37,13 @@ function invalidateDashboard(){
     old.replaceWith(frame);
     return frame;
 }
-async function openDashboard(){
+async function openDashboard(monthChanged=false){
     const frame=invalidateDashboard();
     $('dashboardRefresh').disabled=true;
     $('dashboardStatus').textContent='正在重新加载看板…';
     try{
+        if(!monthChanged)await MonthPanel.load();
+        if(monthChanged||MonthPanel.current()!==MonthPanel.today)dashboardRoute=MonthPanel.route();
         await refresh(true);
         const session=await api('/ll/ez-session');
         localStorage.setItem('ebk_user_token',session.token);
@@ -83,4 +85,5 @@ $('reviewTab').onclick=()=>{showTab('review');refresh().catch(e=>alert(e.message
 $('archiveTab').onclick=()=>guarded(async()=>{showTab('archives');await renderArchives();});
 $('archiveRefresh').onclick=()=>guarded(renderArchives);
 $('dashboardTab').onclick=$('dashboardRefresh').onclick=()=>guarded(()=>openDashboard());
+MonthPanel.bind(next=>guarded(async()=>{try{await MonthPanel.load(next);await openDashboard(true);}catch(e){MonthPanel.error(e);$('monthPicker').value=MonthPanel.current();throw e;}}));
 (async()=>{try{const key=new URLSearchParams(location.hash.slice(1)).get('key');if(key){await api('/ll/session',{key});history.replaceState(null,'','/');}await refresh();setInterval(()=>{if(state?.job.state==='running'&&!busy)refresh(true).then(()=>{if(state.job.state!=='running')renderDetail();}).catch(()=>{$('job').textContent='暂时无法获取检查状态，正在重连；请勿重复提交。若持续无响应，请关闭并重新打开 LedgerLens，已保存数据会保留。';});},3000);}catch(e){$('notice').textContent=e.message;}})();
