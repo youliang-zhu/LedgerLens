@@ -1,30 +1,98 @@
 <!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LedgerLens</title><link rel="icon" href="/favicon.ico"><link rel="stylesheet" href="/ll/ui.css">
-<header><strong class="brand"><img src="/ll/icon.png" width="36" height="36" alt="">LedgerLens</strong><nav><button id="reviewTab">账单与审核</button><button id="archiveTab">账单管理</button><button id="dashboardTab">统计看板</button></nav><span>仅本机 · 自动保存</span></header>
-<div id="notice" role="status">正在连接本地账本…</div>
+<header>
+  <strong class="brand"><img src="/ll/icon.png" width="32" height="32" alt="">LedgerLens</strong>
+  <nav><button id="reviewTab" class="active">记账</button><button id="archiveTab">原件</button><button id="dashboardTab">月报</button></nav>
+  <span class="tagline">只存本机</span>
+</header>
+<div id="notice" class="notice" role="status">正在连接本地账本…</div>
+
 <main id="review">
-<section class="upload"><div><h1>每月导入，只核对疑点</h1><p>原文件保留在本机。相同交易编号重复上传不会新增记录。</p></div>
-<div class="files"><label>微信账单（XLSX）<input id="wechat" type="file" accept=".xlsx"></label><label>支付宝账单（CSV）<input id="alipay" type="file" accept=".csv"></label><label>招商银行流水（PDF）<input id="cmb" type="file" accept=".pdf"></label></div>
-<p class="small">三个平台及历史已导入记录联合核对。银行与支付平台的重复项须由卡尾号、日期、金额、商户／渠道及唯一性共同支持；不按同金额直接合并。</p>
-<div class="actions"><label><input id="ai" type="checkbox" checked> 导入后联合审核全部待处理账单</label><button class="primary" id="upload">导入账单</button><button id="autoReview">联合处理全部账单</button></div>
-<p class="small">AI 使用已配置的 API，可能产生费用。发送时间、金额、状态、替换后的标识及本地核对的用途／关联证据，不发送姓名、原订单号、完整商品描述；并非完全匿名。明确消费、收入、退款和重复来源经规则与 AI 双重通过后自动确认，不保证零误判；只有证据不足的留下人工，低于 1 元不审核、不统计。</p></section>
-<div class="toolbar"><h2 id="count">待处理</h2><select id="filter" aria-label="记录状态"><option value="pending">需人工确认</option><option value="awaiting_ai">待 AI 检查</option><option value="unhandled">全部待处理</option><option value="deferred">已暂缓</option><option value="automatic">自动确认</option><option value="approved">已确认待入账</option><option value="all">全部记录</option></select><input id="search" placeholder="搜索对方、金额或来源编号" aria-label="搜索"><button id="publish">入账已确认记录</button></div>
-<p id="job" role="status"></p><button id="cancelAI" hidden>取消检查，转人工</button><details id="aiDetails"><summary>AI 检查状态</summary><div id="batches"></div></details>
-<div class="workspace"><div id="list"></div><section id="detail"><p>请选择一条记录。</p></section></div>
-<p class="small">自动确认的记录无需再逐笔点击；点击“入账已确认记录”后才会进入统计看板。未运行 AI、检查失败或证据不足的记录留在待处理区；人工修改和暂缓不会被 AI 覆盖。自有转账、不计收支及重复项不进入收支看板。已入账记录暂不支持在此修改。</p>
+  <section class="upload">
+    <div class="upload-head">
+      <div>
+        <h1>导入这个月的账单</h1>
+        <p>微信、支付宝、招行可以一次选齐。银行与平台的同笔扣款会自动核对，不重复统计。</p>
+      </div>
+      <div class="files">
+        <label>微信 XLSX<input id="wechat" type="file" accept=".xlsx"></label>
+        <label>支付宝 CSV<input id="alipay" type="file" accept=".csv"></label>
+        <label>招行 PDF<input id="cmb" type="file" accept=".pdf"></label>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="primary" id="upload">导入账单</button>
+      <span class="small">原件按字节保存在本机，不会上传。</span>
+      <details class="advanced">
+        <summary>高级：让 AI 先初审</summary>
+        <div class="advanced-body">
+          <label class="check"><input id="ai" type="checkbox"> 导入后调用已配置的 API 联合初审</label>
+          <p class="small">会发送时间、金额、状态和替换后的标识，不发送姓名、原订单号或完整商品描述；可能产生费用。AI 初审不能替代人工确认。</p>
+          <button id="autoReview">AI 初审全部待确认</button>
+          <button id="cancelAI" hidden>取消检查</button>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section class="review-panel">
+    <div class="toolbar">
+      <div><h2 id="count">待确认</h2><p class="small">只处理有疑问的记录，其余直接入账。</p></div>
+      <div class="tools">
+        <select id="filter" aria-label="记录状态">
+          <option value="pending">待确认</option>
+          <option value="deferred">已暂缓</option>
+          <option value="approved">待写入</option>
+          <option value="posted">已入账</option>
+          <option value="all">全部</option>
+        </select>
+        <input id="search" placeholder="搜商户或金额" aria-label="搜索">
+        <button id="publish" class="primary">写入月报</button>
+      </div>
+    </div>
+    <p id="job" class="status-line" role="status"></p>
+    <details id="aiDetails" class="advanced compact"><summary>AI 检查记录</summary><div id="batches"></div></details>
+    <div class="workspace">
+      <div id="list"></div>
+      <section id="detail"><p>请选择一条记录。</p></section>
+    </div>
+  </section>
 </main>
+
 <section id="dashboard" hidden>
-<section class="month-panel" aria-label="月份与本月总结">
-<div class="month-toolbar"><button id="monthPrev" aria-label="上个月">‹ 上个月</button><h2 id="monthTitle">本月</h2><input id="monthPicker" type="month" min="1900-01" max="2100-12" aria-label="选择月份"><button id="monthNext" aria-label="下个月">下个月 ›</button><button id="monthToday">回到本月</button></div>
-<div class="month-totals"><span>收入 <strong id="monthIncome">—</strong></span><span>支出 <strong id="monthExpense">—</strong></span><span>收支结余 <strong id="monthNet">—</strong></span></div><p id="monthTotalsStatus" class="small"></p>
-<label id="monthNoteLabel" for="monthNote">本月总结</label><textarea id="monthNote" rows="2" maxlength="5000" placeholder="写下这个月的消费回顾或特别事项…仅保存在本机，不发送 AI。"></textarea>
-<div class="month-save"><span id="monthSaveStatus" class="small" role="status">自动保存</span><button id="monthRetry" hidden>重试保存</button><button id="monthReload" hidden>重新读取</button></div>
+  <section class="month-panel" aria-label="月份与本月总结">
+    <div class="month-toolbar">
+      <button id="monthPrev" aria-label="上个月">‹</button>
+      <h2 id="monthTitle">本月</h2>
+      <button id="monthNext" aria-label="下个月">›</button>
+      <input id="monthPicker" type="month" min="1900-01" max="2100-12" aria-label="选择月份">
+      <button id="monthToday">回到本月</button>
+    </div>
+    <div class="month-totals">
+      <span>个人消费 <strong id="monthPersonal">—</strong></span>
+      <span>总支出 <strong id="monthExpense">—</strong></span>
+      <span>收入 <strong id="monthIncome">—</strong></span>
+      <span>结余 <strong id="monthNet">—</strong></span>
+    </div>
+    <p id="monthTotalsStatus" class="small"></p>
+    <div id="simpleCategories" class="category-grid"></div>
+    <label id="monthNoteLabel" for="monthNote">本月总结</label>
+    <textarea id="monthNote" rows="2" maxlength="5000" placeholder="写下这个月的回顾，只保存在本机。"></textarea>
+    <div class="month-save"><span id="monthSaveStatus" class="small" role="status">自动保存</span><button id="monthRetry" hidden>重试</button><button id="monthReload" hidden>重新读取</button></div>
+  </section>
+
+  <details class="native-panel">
+    <summary>详细流水与原生账本</summary>
+    <div class="actions"><button id="dashboardRefresh">刷新</button><p id="dashboardStatus" class="small" role="status">流水账户余额不代表真实资产。</p></div>
+    <iframe id="ezframe" title="ezBookkeeping 统计看板"></iframe>
+  </details>
 </section>
-<div class="actions"><button id="dashboardRefresh">刷新看板</button><p id="dashboardStatus" class="small" role="status">仅展示已入账记录；流水账户余额不代表真实资产。修改账目请回审核入口。</p></div><iframe id="ezframe" title="ezBookkeeping 统计看板"></iframe></section>
+
 <section id="archives" hidden>
-<h1>本地账单原件</h1><p>上传文件按批次独立保存，不覆盖旧文件；审核、入账和小额屏蔽均不删除原件。解析失败的已接收文件也会保留。</p>
-<p class="small">本机保存不等于备份。换电脑或重装前，请关闭软件并备份整个 .local/app 目录。</p>
-<p id="archiveRoot" class="small"></p><button id="archiveRefresh">刷新并校验原件</button><div id="archiveList" aria-live="polite"></div>
+  <h1>本地账单原件</h1><p class="small">按批次独立保存，不覆盖旧文件；审核、入账和小额屏蔽都不会删除原件。</p>
+  <p class="small">本机保存不等于备份。换电脑前请关闭软件并备份整个 .local/app 目录。</p>
+  <p id="archiveRoot" class="small"></p><button id="archiveRefresh">刷新并校验</button><div id="archiveList" aria-live="polite"></div>
 </section>
+
 <script src="/ll/month.js"></script><script src="/ll/ui.js"></script></html>

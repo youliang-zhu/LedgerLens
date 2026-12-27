@@ -10,8 +10,9 @@ from pathlib import Path
 from evalkit.common import canonical, digest, now
 from .auto_review import VERSION, blockers, validate_review, possible_duplicate
 from . import combined_review as joint
+from .taxonomy import INCOME_CATEGORIES, EXPENSE_CATEGORIES, normalize, suggest as suggest_category
 
-KINDS = {'expense', 'income', 'refund', 'transfer', 'excluded', 'duplicate'}
+KINDS = {'expense', 'income', 'refund', 'transfer', 'excluded', 'duplicate', 'rebate'}
 
 
 def valid_month(month):
@@ -146,7 +147,8 @@ class Store:
                     if possible_duplicate(r, other):
                         hints.append('同金额且日期接近的另一条记录，请核对是否重复（不是自动合并依据）：' + prior['id'])
                 hints.append('可运行 AI 审核：明确的普通消费自动确认，不确定的留给人工。')
-                category = r['type'] if r['platform'] == 'alipay' and kind == 'expense' else ('其他支出' if kind in ('expense', 'refund') else '其他收入')
+                category = suggest_category(r) if kind == 'expense' else (
+                    '其他收入' if kind == 'income' else '其他')
                 db.execute('INSERT INTO items(id,raw,fingerprint,kind,category,hints,updated) VALUES(?,?,?,?,?,?,?)',
                            (r['source_id'], canonical(r), identity(r), kind, category, canonical(hints), now()))
                 self.event(db, r['source_id'], 'source_added', {'dataset': data['dataset_id']})
@@ -343,6 +345,47 @@ class Store:
                 'incomplete': bool(pending or unsynced),
                 'posted': sum(r['state'] == 'posted' for r in visible)}
 
+    def summary(self, month):
+        """Simple monthly view from posted LedgerLens rows.
+
+        Personal consumption excludes work advances (工作垫付), which are
+        receivables until reimbursed.  Refunds and rebates reduce the category
+        they belong to instead of inflating income.
+        """
+        valid_month(month)
+        with self.db() as db:
+            rows = list(db.execute("SELECT kind,category,raw FROM items WHERE state='posted'"))
+        expense = income = 0
+        by_category = {name: 0 for name in EXPENSE_CATEGORIES}
+        income_by_category = {name: 0 for name in INCOME_CATEGORIES}
+        for row in rows:
+            raw = json.loads(row['raw'])
+            if raw['datetime'][:7] != month:
+                continue
+            amount = raw['amount_cents']
+            kind = row['kind']
+            category = normalize(kind, row['category'])
+            if kind == 'expense':
+                expense += amount
+                by_category[category] += amount
+            elif kind in ('refund', 'rebate'):
+                expense -= amount
+                by_category[category] -= amount
+            elif kind == 'income':
+                income += amount
+                income_by_category[category] += amount
+        personal = expense - by_category['工作垫付']
+        return {
+            'month': month,
+            'expense': expense,
+            'personal_expense': personal,
+            'reimbursable': by_category['工作垫付'],
+            'income': income,
+            'net': income - expense,
+            'by_category': by_category,
+            'income_by_category': income_by_category,
+        }
+
     def decide(self, sid, payload):
         action = payload.get('action')
         if action not in ('confirm', 'defer', 'edit'):
@@ -361,7 +404,7 @@ class Store:
             note = payload.get('note', '').strip()
             if kind not in KINDS or len(category) > 40 or len(note) > 500:
                 raise ValueError('类型、分类或说明无效')
-            if kind in ('expense', 'income') and not category:
+            if kind in ('expense', 'income', 'rebate') and not category:
                 raise ValueError('请填写分类')
             state = 'deferred' if action == 'defer' else 'pending' if action == 'edit' else 'approved'
             if state == 'approved':
@@ -385,6 +428,8 @@ class Store:
                         raise ValueError('重复记录须关联同金额的有效保留记录；银行退款入账也可关联已确认的退款。')
                 elif target:
                     raise ValueError('仅退款和重复记录需要关联对象')
+                if kind == 'rebate' and not note:
+                    raise ValueError('请注明返现／AA 返款／押金退回的来源')
                 if kind in ('excluded', 'transfer', 'duplicate') and not note:
                     raise ValueError('请简短注明不计收支／自有转账／重复的依据。')
             # Do not invalidate already-confirmed dependent refunds or duplicates.

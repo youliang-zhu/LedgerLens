@@ -13,6 +13,7 @@ from pathlib import Path
 
 from evalkit.common import load, save_new
 from .store import suppressed, valid_month
+from .taxonomy import normalize
 
 
 def local_open(request, timeout=30):
@@ -221,7 +222,7 @@ class Ez:
         self.backup()
         count = 0
         # Expenses first: a refund can be sent only after its target was sent.
-        rows = sorted(store.snapshot()['items'], key=lambda x: x['kind'] == 'refund')
+        rows = sorted(store.snapshot()['items'], key=lambda x: x['kind'] in ('refund', 'rebate'))
         for item in rows:
             if item['state'] != 'approved':
                 continue
@@ -235,14 +236,14 @@ class Ez:
             r = item['raw']
             # Platform account is deliberately a statistical container, not a bank balance.
             account = self.account({'alipay': '支付宝流水', 'wechat': '微信流水', 'cmb': '招商银行流水'}[r['platform']])
-            category = self.category(item['kind'], item['category'])
+            category = self.category(item['kind'], normalize(item['kind'], item['category']))
             comment = f"[LL:{item['id']}] {r['counterparty']} {r['description']}"
             if item['target']:
                 comment += ' 关联:' + item['target']
             body = {'type': 2 if item['kind'] == 'income' else 3, 'categoryId': category,
                     'time': int(datetime.strptime(r['datetime'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone(timedelta(hours=8))).timestamp()),
                     'utcOffset': 480, 'sourceAccountId': account, 'destinationAccountId': '0',
-                    'sourceAmount': -r['amount_cents'] if item['kind'] == 'refund' else r['amount_cents'],
+                    'sourceAmount': -r['amount_cents'] if item['kind'] in ('refund', 'rebate') else r['amount_cents'],
                     'destinationAmount': 0, 'hideAmount': False, 'tagIds': [], 'pictureIds': [],
                     'comment': comment[:255], 'clientSessionId': 'ledgerlens-' + item['id']}
             store.set_state(item['id'], 'sending')

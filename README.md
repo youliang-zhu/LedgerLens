@@ -22,7 +22,7 @@ An accuracy-first personal finance toolkit for WeChat Pay and Alipay, combining 
 - 不确定的用途与关联交给人工，AI 不作为最终裁判。
 - 保留首次结果和修正后结果，不用纠错后的数据掩盖首次错误。
 
-详情：[核心需求](docs/SPEC.md) · [验收标准](docs/ACCEPTANCE.md) · [数据接口](docs/PROTOCOL.md) · [隐私说明](SECURITY.md)
+详情：[简单记账口径](docs/SIMPLE.md) · [核心需求](docs/SPEC.md) · [验收标准](docs/ACCEPTANCE.md) · [数据接口](docs/PROTOCOL.md) · [隐私说明](SECURITY.md)
 
 ## 当前能力与限制
 

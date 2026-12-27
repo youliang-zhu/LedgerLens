@@ -20,6 +20,7 @@ from evalkit.ai import send
 from evalkit.api_config import load_api_config
 from .store import Store, suppressed
 from .ez import Ez, local_open
+from .taxonomy import EXPENSE_CATEGORIES, INCOME_CATEGORIES, normalize, suggest
 from .archive import Archive
 from .combined_review import prepare as prepare_review, validate as validate_review, context, plans, CHUNK_SIZE
 
@@ -242,6 +243,12 @@ class App:
             report = result['combined_review']
             result['combined_review'] = {'status': report.get('status'),
                                         'auto_approved': report.get('auto_approved', 0)}
+        result['taxonomy'] = {'expense': list(EXPENSE_CATEGORIES),
+                              'income': list(INCOME_CATEGORIES)}
+        # Normalize only the display/choice, not the stored evidence.
+        for item in result['items']:
+            item['display_category'] = normalize(item['kind'], item['category'])
+            item['suggested_category'] = suggest(item['raw'])
         # The full API evidence stays on disk, not copied into every UI response.
         for b in result['batches']:
             ai = b['ai']
@@ -310,7 +317,8 @@ def handler(app):
                     error = None
                 except Exception:
                     totals, error = None, '账本统计暂不可用；总结仍可编辑保存。'
-                return self.respond({'note': note, 'totals': totals, 'totals_error': error})
+                return self.respond({'note': note, 'totals': totals, 'totals_error': error,
+                                     'simple': app.store.summary(month)})
             if path == '/ll/archives':
                 with app.lock:
                     app._expire_ai()
